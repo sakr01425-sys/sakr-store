@@ -81,9 +81,11 @@ def test_create_order_deducts_stock_and_shipping():
     assert j["subtotal_cents"] == 40000
     assert j["shipping_cents"] == 7000
     assert j["total_cents"] == 47000
-    assert j["code"].startswith("ORD-")
+    assert j["code"].startswith("ORD-")  # الكود الطويل بقى مرجع داخلي بس
+    assert j["order_no"] == 1  # أول طلب في المتجر ياخد رقم 1
     assert stock() == before - 2
     setup_module.code = j["code"]
+    setup_module.order_no = j["order_no"]
 
 def test_reject_qty_over_stock_without_deduction():
     before = stock()
@@ -95,11 +97,42 @@ def test_invalid_phone_rejected():
     r = client.post("/api/orders", json=order_payload(qty=1, phone="12345"))
     assert r.status_code == 422
 
-def test_track_order():
-    r = client.post("/api/track", json={"code": setup_module.code, "phone": "01012345678"})
-    assert r.status_code == 200 and r.json()["status"] == "new"
-    r = client.post("/api/track", json={"code": setup_module.code, "phone": "01112345678"})
-    assert r.status_code == 404
+def test_track_order_by_number_from_own_account_only():
+    # صاحب الطلب يتتبع برقم الطلب بس، من غير موبايل: 1 و#1 وأرقام عربية والكود القديم
+    for ref in (1, "1", "#1", "١"):
+        r = client.post("/api/track", json={"order_no": ref})
+        assert r.status_code == 200 and r.json()["order_no"] == 1 and r.json()["status"] == "new", ref
+    r = client.post("/api/track", json={"code": setup_module.code})
+    assert r.status_code == 200 and r.json()["order_no"] == 1
+    # صفحة التتبع: خانة واحدة بس، مفيش موبايل
+    html = client.get("/track").text
+    assert 'name="order_no"' in html and 'name="phone"' not in html and "رقم الطلب" in html
+    # زائر: يتحوّل للدخول ويرجع للتتبع، والـAPI يرفضه
+    guest = TestClient(store.app)
+    r = guest.get("/track", follow_redirects=False)
+    assert r.status_code == 303 and "/login?next=/track" in r.headers["location"]
+    assert guest.post("/api/track", json={"order_no": 1}).status_code == 401
+    # عميل تاني ما يشوفش الطلب، ونفس رسالة الرقم غير الموجود بالظبط
+    other = TestClient(store.app)
+    token = _csrf(other, "/register")
+    r = other.post("/register", data={"csrf": token, "next": "/", "name": "عميل تاني",
+                   "phone": "01112345678", "email": "tracker@test.example",
+                   "password": "test-pass-123", "password2": "test-pass-123"},
+                   follow_redirects=False)
+    assert r.status_code == 303, r.text
+    token = _csrf(other, "/verify-email?email=tracker@test.example")
+    r = other.post("/verify-email", data={"csrf": token, "next": "/account",
+                   "email": "tracker@test.example", "code": _last_code("tracker@test.example")},
+                   follow_redirects=False)
+    assert r.status_code == 303, r.text
+    r_other = other.post("/api/track", json={"order_no": 1})
+    r_missing = other.post("/api/track", json={"order_no": 9999})
+    assert r_other.status_code == 403
+    assert r_other.json()["detail"] == "الطلب ده مش بتاعك. اتأكد من رقم طلبك وحاول تاني، أو شوف طلباتك من صفحة حسابك."
+    assert "items" not in r_other.json() and "total_cents" not in r_other.json()  # من غير أي تفاصيل
+    assert r_missing.status_code == 404
+    assert r_missing.json()["detail"] == "مش لاقيين طلب بالرقم ده. اتأكد من الرقم وحاول تاني."
+    assert other.post("/api/track", json={"code": setup_module.code}).status_code == 403
 
 def test_admin_requires_login_and_csrf():
     anon = TestClient(store.app)
@@ -150,7 +183,12 @@ def test_guest_cannot_checkout_or_order():
 
 def test_account_shows_own_orders():
     r = client.get("/account")
-    assert r.status_code == 200 and "طلباتي" in r.text and setup_module.code in r.text
+    assert r.status_code == 200 and "طلباتي" in r.text and "#1" in r.text
+    assert setup_module.code not in r.text  # الكود الطويل مش ظاهر للعميل
+    # زر تتبع لكل طلب يفتح تتبعه مباشرة
+    assert 'href="/track?order_no=1"' in r.text
+    html = client.get("/track?order_no=1").text
+    assert 'value="1"' in html and "requestSubmit" in html
     assert "حسابي" in client.get("/").text
 
 def test_duplicate_phone_and_wrong_login_rejected():
@@ -172,9 +210,10 @@ def test_duplicate_phone_and_wrong_login_rejected():
     assert c2.get("/account").status_code == 200
 
 def test_telegram_order_text():
-    text = store.telegram_order_text("ORD-TEST", "عميل", "01012345678", "القاهرة", "مدينة نصر",
+    text = store.telegram_order_text(7, "عميل", "01012345678", "القاهرة", "مدينة نصر",
         "شارع 1", "", "cod", [(1, "فينوم", 1000, 2)], 2000, 5000, 7000)
-    assert "ORD-TEST" in text and "فينوم × 2" in text and "الدفع عند الاستلام" in text
+    assert "رقم الطلب: #7" in text and "ORD-" not in text
+    assert "فينوم × 2" in text and "الدفع عند الاستلام" in text
 
 def _insert_product(name, price, stock, cat="عام"):
     with sqlite3.connect(os.environ["DB_PATH"]) as c:
@@ -249,7 +288,9 @@ def test_admin_stats_customers_csv_and_seo():
     assert "01012345678" in a.get("/admin/customers").text
     assert "SAVE10" in a.get("/admin/coupons").text
     r = a.get("/admin/orders/export.csv")
-    assert r.status_code == 200 and setup_module.code in r.text
+    assert r.status_code == 200 and "order_no,code" in r.text and setup_module.code in r.text
+    orders_html = a.get("/admin/orders").text
+    assert "#1" in orders_html and "رقم الطلب" in orders_html
     assert TestClient(store.app).get("/admin/orders/export.csv", follow_redirects=False).status_code == 303
     assert client.get("/wishlist").status_code == 200
     assert "/product/" in client.get("/sitemap.xml").text
@@ -361,13 +402,13 @@ def test_order_email_sent_to_verified_customer():
     payload = order_payload(qty=1); payload["items"] = [{"product_id": pid, "qty": 1}]
     r = client.post("/api/orders", json=payload)
     assert r.status_code == 200, r.text
-    code = r.json()["code"]
+    code = r.json()["code"]; ref = f"#{r.json()['order_no']}"
     for _ in range(50):
-        mails = [m for m in SENT_EMAILS if m["to"] == "customer@test.example" and code in m["subject"]]
+        mails = [m for m in SENT_EMAILS if m["to"] == "customer@test.example" and ref in m["subject"]]
         if mails: break
         _time.sleep(0.1)
     assert mails, "order email not sent"
-    assert "منتج إيميل" in mails[0]["text"] and code in mails[0]["text"]
+    assert "منتج إيميل" in mails[0]["text"] and ref in mails[0]["text"] and code not in mails[0]["text"]
     assert "<table" in mails[0]["html"]
     # تغيير الحالة من الأدمن يبعت إيميل تحديث
     with sqlite3.connect(os.environ["DB_PATH"]) as db:
@@ -376,7 +417,7 @@ def test_order_email_sent_to_verified_customer():
     a.post(f"/admin/orders/{oid}/status", data={"csrf": _admin_csrf(a), "status": "confirmed"},
            follow_redirects=False)
     for _ in range(50):
-        upd = [m for m in SENT_EMAILS if m["to"] == "customer@test.example" and code in m["subject"]
+        upd = [m for m in SENT_EMAILS if m["to"] == "customer@test.example" and ref in m["subject"]
                and "تم التأكيد" in m["subject"]]
         if upd: break
         _time.sleep(0.1)
@@ -453,16 +494,20 @@ def test_sitemap_hreflang_alternates():
 
 def test_order_idempotency_no_double_charge():
     with sqlite3.connect(os.environ["DB_PATH"]) as c:
-        c.execute("UPDATE products SET stock=5 WHERE id=?", (setup_module.pid,)); c.commit()
+        c.execute("UPDATE products SET stock=5 WHERE id=?", (setup_module.pid,))
+        c.execute("UPDATE product_variants SET stock=5 WHERE product_id=?", (setup_module.pid,)); c.commit()
     payload = order_payload(qty=1); payload["idempotency_key"] = "test-idem-123"
     r1 = client.post("/api/orders", json=payload)
     assert r1.status_code == 200, r1.text
     r2 = client.post("/api/orders", json=payload)
     assert r2.status_code == 200 and r2.json()["code"] == r1.json()["code"]
+    assert r2.json()["order_no"] == r1.json()["order_no"]  # نفس الرقم، ما استهلكش رقم جديد
     with sqlite3.connect(os.environ["DB_PATH"]) as c:
         stock = c.execute("SELECT stock FROM products WHERE id=?", (setup_module.pid,)).fetchone()[0]
         n = c.execute("SELECT COUNT(*) FROM orders WHERE idempotency_key='test-idem-123'").fetchone()[0]
-    assert stock == 4 and n == 1
+        max_no = c.execute("SELECT MAX(order_no) FROM orders").fetchone()[0]
+        total = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    assert stock == 4 and n == 1 and max_no == total  # تسلسل من 1 من غير فجوات من التكرار
 
 def test_header_guest_vs_logged_in_both_languages():
     guest = TestClient(store.app)
@@ -482,6 +527,55 @@ def test_header_guest_vs_logged_in_both_languages():
     assert "My account" in en_in and 'action="/logout"' in en_in and "Sign out" in en_in
     client.get("/lang/ar?next=/")
 
+def _header(html):
+    return html.split("<header>",1)[1].split("</header>",1)[0]
+
+def test_header_reviews_logout_separate_and_wishlist_fab():
+    guest = TestClient(store.app)
+    ar = guest.get("/").text
+    h = _header(ar)
+    assert 'href="/reviews"' in h and "التقييمات" in h
+    assert 'href="/wishlist"' not in h and "المفضلة" not in h
+    assert 'id="wishFab" href="/wishlist"' in ar and 'aria-label="المفضلة"' in ar
+    assert "#wishFab{position:fixed" in ar and "width:52px;height:52px" in ar
+    assert "bottom:calc(92px" in ar  # فوق شريط السلة في الموبايل
+    guest.get("/lang/en?next=/")
+    en = guest.get("/").text
+    h = _header(en)
+    assert 'href="/reviews"' in h and "Reviews" in h
+    assert 'href="/wishlist"' not in h and "Wishlist" not in h
+    assert 'id="wishFab" href="/wishlist"' in en and 'aria-label="Wishlist"' in en
+    # مسجل: التقييمات مكان الخروج القديم داخل التنقل، والخروج بعد </nav> في الطرف المنفصل
+    ar_in = client.get("/").text
+    h = _header(ar_in)
+    assert h.index('href="/account"') < h.index('href="/reviews"') < h.index('href="/cart"') < h.index('class="lang-btn"')
+    assert h.index('action="/logout"') > h.index("</nav>")
+    assert 'href="/wishlist"' not in h and 'id="wishFab" href="/wishlist"' in ar_in
+    client.get("/lang/en?next=/")
+    en_in = client.get("/").text
+    h = _header(en_in)
+    assert h.index('href="/account"') < h.index('href="/reviews"') < h.index('href="/cart"')
+    assert h.index('action="/logout"') > h.index("</nav>") and "Sign out" in h
+    client.get("/lang/ar?next=/")
+
+def test_logout_from_header_still_works():
+    with sqlite3.connect(os.environ["DB_PATH"]) as c:
+        cur = c.execute("""INSERT INTO users(name,phone,email,email_verified,lang,password_hash,created_at)
+            VALUES('عميل خروج','01099990000','logout@test.example',1,'ar',?,'2026-01-01')""",
+            (store.hash_password("test-pass-123"),))
+        uid = cur.lastrowid
+        c.commit()
+    c = TestClient(store.app)
+    c.cookies.set("customer_session", store.make_customer_session(uid, 0),
+                  domain="testserver.local", path="/")
+    home = c.get("/").text
+    assert 'action="/logout"' in _header(home)
+    token = re.search(r'action="/logout".*?name="csrf" value="([^"]+)"', home, re.S).group(1)
+    r = c.post("/logout", data={"csrf": token}, follow_redirects=False)
+    assert r.status_code == 303
+    assert c.get("/account", follow_redirects=False).status_code == 303
+    assert 'action="/logout"' not in _header(c.get("/").text)
+
 def test_password_show_toggle_on_all_password_pages():
     guest = TestClient(store.app)
     for path, count in [("/register", 2), ("/login", 1), ("/reset-password", 2), ("/admin/login", 1)]:
@@ -495,3 +589,139 @@ def test_password_show_toggle_on_all_password_pages():
     guest.get("/lang/en?next=/")
     assert 'aria-label="Show password"' in guest.get("/login").text
     assert 'aria-label="Show password"' in guest.get("/register").text
+
+
+def test_design_system_buttons_and_stat_labels():
+    html = TestClient(store.app).get("/").text
+    # أهداف لمس وحالات زر كاملة
+    for token in ("min-height:48px", ".btn:active", ".btn2:hover", ".btn-danger",
+                  ".btn.is-loading", "@media(prefers-reduced-motion:reduce)",
+                  "width:44px;height:44px", "aria-pressed=\"false\""):
+        assert token in html, token
+    # منع الإرسال المكرر بصريًا في النماذج العادية
+    assert "f.dataset.submitted" in html and "is-loading" in html
+    # كروت إحصائيات الأدمن: عنوان على سطرين مقصودين لا لف قوسين
+    admin = TestClient(store.app)
+    admin.post("/admin/login", data={"password": "test-admin-pass"})
+    home = admin.get("/admin").text
+    assert "مبيعات النهارده<small>من غير الطلبات الملغية</small>" in home
+    assert "إجمالي المبيعات<small>من غير الطلبات الملغية</small>" in home
+    assert "(بدون الملغي)" not in home
+
+
+def test_order_no_backfill_old_orders_in_creation_order():
+    """قاعدة قديمة من غير عمود order_no: الأرقام تتسند 1..N بترتيب الإنشاء وتثبت."""
+    import tempfile
+    old_path = store.DB_PATH
+    tmp = Path(tempfile.mkdtemp()) / "old.db"
+    with sqlite3.connect(tmp) as c:
+        c.execute("""CREATE TABLE orders(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE,
+                     customer_name TEXT NOT NULL, phone TEXT NOT NULL, governorate TEXT NOT NULL,
+                     city TEXT NOT NULL, address TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+                     payment_method TEXT NOT NULL, subtotal_cents INTEGER NOT NULL,
+                     shipping_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'new', stock_restored INTEGER NOT NULL DEFAULT 0,
+                     created_at TEXT NOT NULL)""")
+        rows = [("ORD-OLD-3", "2026-01-03T00:00:00+00:00"),
+                ("ORD-OLD-1", "2026-01-01T00:00:00+00:00"),
+                ("ORD-OLD-2", "2026-01-02T00:00:00+00:00")]
+        for code, created in rows:
+            c.execute("""INSERT INTO orders(code,customer_name,phone,governorate,city,address,
+                         payment_method,subtotal_cents,shipping_cents,total_cents,created_at)
+                         VALUES(?,'عميل','01012345678','القاهرة','مدينة','عنوان','cod',100,100,200,?)""",
+                      (code, created))
+        c.commit()
+    try:
+        store.DB_PATH = tmp
+        store.init_db()
+        store.init_db()  # إعادة التشغيل ما تغيّرش الأرقام
+        with sqlite3.connect(tmp) as c:
+            got = dict(c.execute("SELECT code,order_no FROM orders").fetchall())
+            idx = [r[1] for r in c.execute("PRAGMA index_list(orders)")]
+        assert got == {"ORD-OLD-1": 1, "ORD-OLD-2": 2, "ORD-OLD-3": 3}, got
+        assert "idx_orders_order_no" in idx
+    finally:
+        store.DB_PATH = old_path
+
+
+def test_brand_identity_font_icons_og_empty_states_email():
+    guest = TestClient(store.app)
+    html = guest.get("/").text
+    # خط Cairo محلي + preload + توكنز
+    assert "@font-face" in html and "/static/fonts/cairo-arabic.woff2" in html
+    assert 'rel="preload" href="/static/fonts/cairo-arabic.woff2"' in html
+    assert "--navy-900" in html and "--gold-500" in html and "--dur-base" in html
+    assert "line-height:1.75" in html
+    font = guest.get("/static/fonts/cairo-arabic.woff2")
+    assert font.status_code == 200 and "immutable" in font.headers.get("cache-control", "")
+    assert guest.get("/static/fonts/OFL.txt").status_code == 200
+    assert guest.get("/static/fonts/../app.py").status_code in (404, 400)
+    # أيقونات SVG بدل إيموجي المزايا، وإيموجي الشعار المؤقت باقي
+    for emoji in ("💵", "🚚", "📦"):
+        assert emoji not in html, emoji
+    assert html.count('class="ic"') >= 10
+    assert "🦅" not in html and 'class="brand-logo' in html  # شعار S الجناح اتركب
+    assert "hero-visual" in html and "feather-deco" in html
+    # OG افتراضي + Twitter
+    assert 'property="og:image" content="http://127.0.0.1:8010/static/og-home.png"' in html \
+        or '/static/og-home.png' in html
+    assert 'name="twitter:card" content="summary_large_image"' in html
+    og = guest.get("/static/og-home.png")
+    assert og.status_code == 200 and og.headers["content-type"].startswith("image/png")
+    # حالة فراغ بحث مصممة
+    empty = guest.get("/?q=zzzz-no-match").text
+    assert "empty-state" in empty and "مفيش منتجات مطابقة" in empty
+    # سلة/مفضلة فاضية: HTML الحالة جاهز للـJS
+    assert "empty-state" in guest.get("/cart").text
+    assert "empty-state" in guest.get("/wishlist").text
+    # placeholder من غير إيموجي عملاق
+    assert "noimg-initial" in html
+    # قالب إيميل بهوية الخريصي: شريط عنابي + زر وردي + جدول طلب
+    subject, text, body = store.order_email_content(
+        "ar", 7, "عميل", "القاهرة", "مدينة نصر", "شارع 1", "cod",
+        [(1, "منتج", 1000, 2)], 2000, 0, "", 500, 2500)
+    assert "#5b2333" in body and "linear-gradient(135deg,#e2607f" in body
+    assert "/track" in body and "#7" in body and "/static/brand/logo-192.png" in body and "🦅" not in body
+    shell = store.email_shell("en", "<p>hi</p>", "Track", "https://x.example/track")
+    assert 'dir="ltr"' in shell and "Track" in shell
+
+def _drawer(html):
+    return html.split('id="mobileDrawer"',1)[1].split("</aside>",1)[0]
+
+def test_mobile_drawer_guest_and_logged_in_both_languages():
+    guest = TestClient(store.app)
+    ar = guest.get("/").text
+    # همبرجر + درج مخفي افتراضيًا + تعتيم، وروابط الزائر كاملة جوه الدرج
+    assert 'id="menuBtn"' in ar and 'aria-expanded="false"' in ar and 'aria-controls="mobileDrawer"' in ar
+    assert 'aria-label="القائمة"' in ar and 'id="drawerBackdrop" hidden' in ar
+    assert 'role="dialog" aria-modal="true"' in ar and 'id="drawerClose"' in ar and 'aria-label="إغلاق القائمة"' in ar
+    d = _drawer(ar)
+    for href in ['href="/"','href="/track"','href="/login"','href="/register"','href="/reviews"','href="/cart"','href="/wishlist"','href="/lang/en']:
+        assert href in d, href
+    assert "تسجيل الخروج" not in d
+    # CSS: الدرج والهمبرجر مخفيين على الشاشات الكبيرة، وعلى الموبايل روابط الهيدر مخفية
+    assert "#menuBtn,.mobile-tools,#mobileDrawer,#drawerBackdrop{display:none}" in ar
+    assert "header nav,header .logout-form{display:none}" in ar
+    assert "width:min(80vw,320px)" in ar and "[dir=rtl] #mobileDrawer" in ar
+    assert "#mobileDrawer nav a{" in ar and "min-height:52px" in ar
+    assert "body.drawer-open{overflow:hidden}" in ar
+    # إنجليزي زائر
+    guest.get("/lang/en?next=/")
+    en = guest.get("/").text
+    assert 'aria-label="Menu"' in en and 'aria-label="Close menu"' in en
+    d = _drawer(en)
+    for label in ["Home","Track order","Sign in","Create account","Reviews","Cart","Wishlist"]:
+        assert label in d, label
+    assert "Sign out" not in d
+    # مسجل عربي: حسابي + خروج منفصل تحت في الدرج، من غير دخول/حساب جديد
+    ar_in = client.get("/").text
+    d = _drawer(ar_in)
+    assert 'href="/account"' in d and "حسابي" in d and 'class="drawer-logout"' in d and "تسجيل الخروج" in d
+    assert 'href="/login"' not in d and 'href="/register"' not in d
+    assert d.index('href="/wishlist"') < d.index('class="drawer-logout"')
+    # مسجل إنجليزي
+    client.get("/lang/en?next=/")
+    en_in = client.get("/").text
+    d = _drawer(en_in)
+    assert "My account" in d and "Sign out" in d and 'href="/login"' not in d
+    client.get("/lang/ar?next=/")

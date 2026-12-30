@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role="img" aria-label="الخريصي">
+  <title>الخريصي</title>
+  <!-- حلقة مزدوجة rose-gold -->
+  <circle cx="100" cy="100" r="87" fill="none" stroke="#b76e79" stroke-width="5"/>
+  <circle cx="100" cy="100" r="76" fill="none" stroke="#d29aa4" stroke-width="2.5"/>
+  <!-- معيّنان على جانبي الحلقة -->
+  <polygon points="13,100 20,93 27,100 20,107" fill="#b76e79" transform="translate(-7 0)"/>
+  <polygon points="173,100 180,93 187,100 180,107" fill="#b76e79" transform="translate(7 0)"/>
+  <!-- حرف خ -->
+  <path d="M146 70 C144 80 137 84 127 84 L84 84 C65 84 54 98 60 115 C67 139 92 153 113 147 C133 141 144 121 135 104"
+        fill="none" stroke="#9c4a5e" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- نقطة الخاء معيّن -->
+  <polygon points="104,44 116,58 104,72 92,58" fill="#d29aa4"/>
+  <!-- خط سفلي بمعيّنين -->
+  <path d="M76 164 H124" stroke="#b76e79" stroke-width="3.5" stroke-linecap="round"/>
+  <polygon points="66,164 71,159 76,164 71,169" fill="#b76e79"/>
+  <polygon points="124,164 129,159 134,164 129,169" fill="#b76e79"/>
+</svg>
